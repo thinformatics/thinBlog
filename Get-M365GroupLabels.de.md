@@ -1,6 +1,6 @@
 # Microsoft Teams – Sensitivity Labels in einer sensiblen Umgebung prüfen
 
-Dieses Betriebshandbuch gilt für [Get-M365GroupLabels.ps1 in Revision 79ff03f](https://github.com/thinformatics/thinBlog/blob/79ff03fafb81a5e8710ba9001880c93d3b452cf4/Get-M365GroupLabels.ps1). Die Anleitung lässt sich lokal speichern und ohne Chat oder KI-Assistent abarbeiten.
+Dieses Betriebshandbuch gilt für [Get-M365GroupLabels.ps1 in Revision 9bef443](https://github.com/thinformatics/thinBlog/blob/9bef44397043156f5fd52312ab0883f35e12a324/Get-M365GroupLabels.ps1). Die Anleitung lässt sich lokal speichern und ohne Chat oder KI-Assistent abarbeiten.
 
 **KI-Hinweis** – Das Skript wurde mit OpenAI Codex entwickelt. Zur Laufzeit werden keine KI-Dienste aufgerufen. Die Anmeldung und die Datenabfrage benötigen Microsoft Entra und Microsoft Graph in der öffentlichen Microsoft-Cloud. Die HTML-Datei läuft lokal, enthält eingebettetes JavaScript und lädt keine externen Ressourcen.
 
@@ -25,42 +25,94 @@ Das Skript zählt Teams anhand der Microsoft-365-Gruppen mit der Bereitstellungs
 
 Die Anwendung kann mehr lesen, als der Bericht ausgibt. Vor Freigabe den [Berechtigungsumfang](https://learn.microsoft.com/graph/permissions-reference#groupreadall) prüfen. Für getrennte Zuständigkeiten eine eigene Single-Tenant-App als öffentlichen Client für interaktive Desktop-Anmeldung nach der [Microsoft-Anleitung](https://learn.microsoft.com/powershell/microsoftgraph/authentication-commands) konfigurieren, Benutzerzuweisung einschränken und die Anwendungs-ID als `-ClientId` übergeben. Die für die Plattform erforderlichen Redirect-URIs einschließlich WAM beachten. Ohne ClientId erfolgt die Anmeldung über die Standardanwendung von Microsoft Graph PowerShell. Bereits erteilte Zustimmungen bleiben bestehen. Für einen strikt auditfreien Betrieb eine eigene App ohne Auditfreigabe verwenden.
 
-## 2. Nur die geprüfte Skriptdatei beziehen
+## 2. Skript herunterladen und prüfen
 
-Auf einem zugelassenen Beschaffungssystem in einer neuen PowerShell-7-Sitzung arbeiten. Die folgenden Beispiele verwenden Windows-Pfade. Einen **leeren, zugriffsbeschränkten** Arbeitsordner bereitstellen. Keine anderen Skripte oder Daten aus dem Repository übernehmen.
+**Ziel dieses Schritts** ist eine lokale, geprüfte Kopie von `Get-M365GroupLabels.ps1`. Es wird nur die Skriptdatei heruntergeladen. Die Modulinstallation und der erste Lauf folgen in Schritt 3. Wer das Skript bereits von der IT erhalten hat, kann mit Schritt 3 beginnen und dort den bereitgestellten Pfad einsetzen.
+
+Auf einem zugelassenen Windows-Rechner **PowerShell 7** mit `pwsh -NoProfile` öffnen. Den gesamten folgenden Block kopieren. Der Block legt einen versionsbezogenen Ordner im lokalen Benutzerprofil an. Bei wiederholter Ausführung prüft er die vorhandene Datei erneut. Die Ausgabe nennt den vollständigen Pfad, beide Prüfsummen und den Signaturstatus.
 
 ```powershell
-$stage = 'C:\Transfer\TeamsReview'
-$revision = '79ff03fafb81a5e8710ba9001880c93d3b452cf4'
-$file = Join-Path $stage 'Get-M365GroupLabels.ps1'
-if (Test-Path -LiteralPath $file) { throw 'Zieldatei existiert bereits.' }
-$uri = "https://raw.githubusercontent.com/thinformatics/thinBlog/$revision/Get-M365GroupLabels.ps1"
-Invoke-WebRequest -Uri $uri -OutFile $file -ErrorAction Stop
-$expected = 'D254F998CD66B033BECA688F3787EA2FA2CD7159EBBD5F74F626996E898DDBFE'
-if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $expected) {
-    throw 'Prüfsumme weicht ab. Datei sperren und Herkunft klären.'
+$revision = '9bef44397043156f5fd52312ab0883f35e12a324'
+$stage = Join-Path $env:LOCALAPPDATA 'TeamsLabelReport\9bef443'
+New-Item -Path $stage -ItemType Directory -Force -ErrorAction Stop | Out-Null
+$scriptFile = Join-Path $stage 'Get-M365GroupLabels.ps1'
+if (!(Test-Path -LiteralPath $scriptFile)) {
+    $uri = "https://raw.githubusercontent.com/thinformatics/thinBlog/$revision/Get-M365GroupLabels.ps1"
+    Invoke-WebRequest -Uri $uri -OutFile $scriptFile -ErrorAction Stop
 }
-Get-AuthenticodeSignature -FilePath $file
+$expected = 'B5CD89D21470D4D36A21A76F82922800AE1151802DB29FBBA7D8CB263E55C6AC'
+$actual = (Get-FileHash -LiteralPath $scriptFile -Algorithm SHA256 -ErrorAction Stop).Hash
+"Datei       $scriptFile"
+"Soll        $expected"
+"Ist         $actual"
+if ($actual -ne $expected) { throw 'Prüfsumme weicht ab. Datei nicht ausführen.' }
+'OK – Prüfsumme stimmt überein.'
+Get-AuthenticodeSignature -LiteralPath $scriptFile |
+    Format-List Path, Status, StatusMessage
 ```
 
-Der Hash gilt für die unveränderte Raw-Datei mit LF-Zeilenenden. Ein Windows-Git-Checkout kann Zeilenenden ändern. Die Prüfsumme aus demselben Repository allein belegt die Herkunft nicht. Den Commit und den Hash über einen separat freigegebenen internen Kanal bestätigen. Diese Version hat keine Herausgebersignatur.
+**Erwartetes Ergebnis** ist `OK – Prüfsumme stimmt überein.` und für die veröffentlichte Datei `NotSigned`. Das selbst erstellte Berichtsskript hat keine Herausgebersignatur. Die Signaturen des Microsoft-Moduls sind davon unabhängig. Bei abweichendem Hash nicht fortfahren. Der Hash gilt für die Raw-Datei mit LF-Zeilenenden.
 
-1. Quelltext in einem lokalen Editor prüfen. Besonders Anmeldung, Graph-Endpunkte, Schreibzugriffe, HTML und eingebettetes JavaScript kontrollieren. Internen Review und Freigabe dokumentieren.
-2. Modul über die interne Softwareverteilung bereitstellen. Falls vorgesehen, auf dem Beschaffungssystem mit `Save-Module -Name Microsoft.Graph.Authentication -RequiredVersion <freigegebene Version> -Repository PSGallery -Path $stage` beziehen. Den Platzhalter ersetzen. Herkunft, Signaturen, Abhängigkeiten und Integrität nach dem internen Verfahren prüfen. Das Modulverzeichnis in einen freigegebenen PowerShell-Modulpfad verteilen.
-3. Nur freigegebene Artefakte auf das Administrationssystem übertragen. Den Hash dort erneut gegen den genehmigten Wert prüfen. Bei Signaturpflicht das geprüfte Skript intern signieren lassen, den neuen Hash dokumentieren und Signatur sowie Vertrauenskette verifizieren. Ausführungsrichtlinien und Anwendungskontrollen beibehalten.
-4. Skript und Ausgabedaten getrennt aufbewahren. Einen verschlüsselten, zugriffsbeschränkten Ausgabeordner ohne automatische externe Synchronisation verwenden. Das Skript legt den Ordner nicht an. Auf dem Zielsystem ist kein GitHub-Zugriff erforderlich.
+**Bei getrennter Beschaffung** prüft die IT Quelltext, Anmeldung, Graph-Aufrufe und lokale Ausgaben. Revision und SHA-256 über einen unabhängigen, intern freigegebenen Kanal bestätigen. Nur freigegebene Artefakte übertragen und Hash am Ziel erneut prüfen. Bei Signaturpflicht das Skript intern signieren lassen und den neuen Hash sowie die Vertrauenskette verifizieren. Sicherheitsrichtlinien beibehalten. Auf dem Zielrechner ist dann kein GitHub-Zugang nötig.
 
-## 3. Ausführung ohne Audit
+## 3. Modul vorbereiten, lokal testen und Bericht starten
 
-Eine frische Konsole mit `pwsh -NoProfile` öffnen. Beispielpfade und Mandanten-ID ersetzen. Zunächst mit einer freigegebenen Testumgebung und bekannten Teams mit und ohne Label prüfen. Bei der Anmeldung Konto, Organisation, App und angeforderte Rechte kontrollieren. Bei unerwarteten Anforderungen abbrechen.
+### 3.1 Microsoft-Modul einmalig installieren
+
+Die folgenden Schritte auf dem **ausführenden Rechner unter dem späteren Benutzerkonto** in PowerShell 7 durchführen. Version und bereits verfügbare Installationen prüfen.
 
 ```powershell
-$scriptFile = 'C:\AdminTools\Get-M365GroupLabels.ps1'
-$output = 'D:\Geschuetzt\TeamsReports'
+"PowerShell $($PSVersionTable.PSVersion)"
+Get-Module Microsoft.Graph.Authentication -ListAvailable | Format-List Name, Version, Path
+```
+
+Ist bereits eine freigegebene Version aufgeführt, direkt bei 3.2 weitermachen. Bleibt die Modulliste leer und ist die PowerShell Gallery zugelassen, das Modul einmalig installieren.
+
+```powershell
+Install-Module -Name Microsoft.Graph.Authentication -Scope CurrentUser -Repository PSGallery -ErrorAction Stop
+```
+
+Alternativ stellt die IT das geprüfte Modul einschließlich Abhängigkeiten über die interne Softwareverteilung bereit. Für die Beschaffung kann sie `Save-Module` mit der freigegebenen Version nutzen. Das Speichern allein installiert das Modul noch nicht. Bei umgeleiteten Dokumentenordnern kann auch eine CurrentUser-Installation auf einer Netzwerkfreigabe liegen.
+
+### 3.2 Ohne Anmeldung prüfen
+
+In einer neuen PowerShell 7 mit `pwsh -NoProfile` diesen Block ausführen. Die folgenden Beispiele für den Bericht in **derselben Sitzung** ausführen. Bei interner Verteilung den ersten Pfad ersetzen. Für die Berichte einen zugriffsbeschränkten, verschlüsselten Speicherort ohne externe Synchronisation verwenden. Das Skript legt fehlende Unterordner an und übernimmt die dort geltenden Zugriffsrechte.
+
+```powershell
+$scriptFile = Join-Path $env:LOCALAPPDATA 'TeamsLabelReport\9bef443\Get-M365GroupLabels.ps1'
+$output = Join-Path $env:LOCALAPPDATA 'TeamsLabelReport\Berichte'
+if (!(Test-Path -LiteralPath $scriptFile -PathType Leaf)) { throw "Skript fehlt: $scriptFile" }
+& $scriptFile -CheckOnly -OutputDirectory $output
+```
+
+Erst nach **„Lokale Prüfung erfolgreich“** mit 3.3 fortfahren. Der Test lädt das Modul, prüft die benötigten Befehle und öffnet eine temporäre Prüfdatei, die beim Schließen gelöscht wird. Die Mandantenberechtigungen werden erst beim tatsächlichen Lauf geprüft.
+
+#### Wenn PowerShell das Modul findet, aber nicht laden kann
+
+`Get-Module -ListAvailable` zeigt auffindbare Dateien. Den tatsächlichen Import in einer frischen Sitzung separat testen. Die ältere Skriptversion kann auch bei Importfehlern eine allgemeine Meldung zu `#requires` anzeigen.
+
+```powershell
+Get-ExecutionPolicy -List | Format-List Scope, ExecutionPolicy
+$ExecutionContext.SessionState.LanguageMode
+try {
+    Import-Module Microsoft.Graph.Authentication -PassThru -ErrorAction Stop |
+        Format-List Name, Version, Path
+} catch {
+    $_ | Format-List Exception, FullyQualifiedErrorId, CategoryInfo, ScriptStackTrace -Force
+    $_.Exception.ToString()
+}
+```
+
+- Bei einer Herausgeberabfrage die betroffene Datei und die Freigabe mit der IT prüfen. Keine pauschale dauerhafte Vertrauensentscheidung treffen. Bei abgelehnter Ausführung kann der Import scheitern.
+- Bei einem Netzwerkpfad die [PowerShell-Ausführungsrichtlinie](https://learn.microsoft.com/powershell/module/microsoft.powershell.core/about/about_execution_policies) und Anwendungssteuerung von der IT prüfen lassen. Eine verwaltete lokale Modulinstallation kann die IT bereitstellen. Keine Richtlinien umgehen.
+- Bei einem Fehler der IT die erste konkrete Importmeldung, Version und Modulpfad mitteilen. Interne Pfade und Benutzernamen vor externer Weitergabe entfernen.
+
+### 3.3 Bericht ohne Audit erstellen
+
+Die Beispieldomäne durch den eigenen Mandanten ersetzen. Eine eigene App-Registrierung ist optional. Bei der Anmeldung Konto, Organisation, App und angeforderte Rechte prüfen.
+
+```powershell
 $tenant = 'contoso.onmicrosoft.com'
-$PSVersionTable.PSVersion
-Get-Module Microsoft.Graph.Authentication -ListAvailable | Select-Object Version,Path
-Get-Help $scriptFile -Full
 $params = @{
     TenantId = $tenant
     OutputDirectory = $output
