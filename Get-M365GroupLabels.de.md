@@ -4,6 +4,12 @@ Dieses Betriebshandbuch gilt für [Get-M365GroupLabels.ps1 in Revision 79ff03f](
 
 **KI-Hinweis** – Das Skript wurde mit OpenAI Codex entwickelt. Zur Laufzeit werden keine KI-Dienste aufgerufen. Die Anmeldung und die Datenabfrage benötigen Microsoft Entra und Microsoft Graph in der öffentlichen Microsoft-Cloud. Die HTML-Datei läuft lokal, enthält eingebettetes JavaScript und lädt keine externen Ressourcen.
 
+## Vorschau des HTML-Berichts
+
+![Beispielbericht mit 70 Prozent Label-Abdeckung und einer Tabelle mit Teamnamen, Sensitivity Labels, Besitzern und Beschreibungen](assets/teams-label-report.png)
+
+Im fiktiven Beispiel haben **7 von 10 Teams ein Label (70 %)**. Die Tabelle zeigt nur diese sieben Teams. Suche und Label-Filter grenzen die Liste ein. Die Quote oben bezieht sich weiterhin auf alle zehn Teams. Ein Klick auf den Teamnamen öffnet die Details.
+
 ## 1. Einsatz vorab prüfen
 
 Das Skript zählt Teams anhand der Microsoft-365-Gruppen mit der Bereitstellungsoption `Team`. Es liest das **Containerlabel** der Gruppe. Es untersucht weder Dateien noch Nachrichten. Der Graph-Batch verwendet HTTP POST als Transport für GET-Abfragen. Das Skript ändert keine Gruppen, Labels oder Besitzer.
