@@ -1,6 +1,6 @@
 # Microsoft Teams – Sensitivity Labels in einer sensiblen Umgebung prüfen
 
-Dieses Betriebshandbuch gilt für [Get-M365GroupLabels.ps1 in Revision 9bef443](https://github.com/thinformatics/thinBlog/blob/9bef44397043156f5fd52312ab0883f35e12a324/Get-M365GroupLabels.ps1). Die Anleitung lässt sich lokal speichern und ohne Chat oder KI-Assistent abarbeiten.
+Dieses Betriebshandbuch gilt für [Get-M365GroupLabels.ps1 in Revision 4eaccb3](https://github.com/thinformatics/thinBlog/blob/4eaccb3eb06ade831297f63ccb8ae07da9d859f4/Get-M365GroupLabels.ps1). Die Anleitung lässt sich lokal speichern und ohne Chat oder KI-Assistent abarbeiten.
 
 **KI-Hinweis** – Das Skript wurde mit OpenAI Codex entwickelt. Zur Laufzeit werden keine KI-Dienste aufgerufen. Die Anmeldung und die Datenabfrage benötigen Microsoft Entra und Microsoft Graph in der öffentlichen Microsoft-Cloud. Die HTML-Datei läuft lokal, enthält eingebettetes JavaScript und lädt keine externen Ressourcen.
 
@@ -32,15 +32,15 @@ Die Anwendung kann mehr lesen, als der Bericht ausgibt. Vor Freigabe den [Berech
 Auf einem zugelassenen Windows-Rechner **PowerShell 7** mit `pwsh -NoProfile` öffnen. Den gesamten folgenden Block kopieren. Der Block legt einen versionsbezogenen Ordner im lokalen Benutzerprofil an. Bei wiederholter Ausführung prüft er die vorhandene Datei erneut. Die Ausgabe nennt den vollständigen Pfad, beide Prüfsummen und den Signaturstatus.
 
 ```powershell
-$revision = '9bef44397043156f5fd52312ab0883f35e12a324'
-$stage = Join-Path $env:LOCALAPPDATA 'TeamsLabelReport\9bef443'
+$revision = '4eaccb3eb06ade831297f63ccb8ae07da9d859f4'
+$stage = Join-Path $env:LOCALAPPDATA 'TeamsLabelReport\4eaccb3'
 New-Item -Path $stage -ItemType Directory -Force -ErrorAction Stop | Out-Null
 $scriptFile = Join-Path $stage 'Get-M365GroupLabels.ps1'
 if (!(Test-Path -LiteralPath $scriptFile)) {
     $uri = "https://raw.githubusercontent.com/thinformatics/thinBlog/$revision/Get-M365GroupLabels.ps1"
     Invoke-WebRequest -Uri $uri -OutFile $scriptFile -ErrorAction Stop
 }
-$expected = 'B5CD89D21470D4D36A21A76F82922800AE1151802DB29FBBA7D8CB263E55C6AC'
+$expected = '0A427B2B966C8657B9B51187FC4960494E0018312AEECE91121560E8CB1ADB70'
 $actual = (Get-FileHash -LiteralPath $scriptFile -Algorithm SHA256 -ErrorAction Stop).Hash
 "Datei       $scriptFile"
 "Soll        $expected"
@@ -79,13 +79,28 @@ Alternativ stellt die IT das geprüfte Modul einschließlich Abhängigkeiten üb
 In einer neuen PowerShell 7 mit `pwsh -NoProfile` diesen Block ausführen. Die folgenden Beispiele für den Bericht in **derselben Sitzung** ausführen. Bei interner Verteilung den ersten Pfad ersetzen. Für die Berichte einen zugriffsbeschränkten, verschlüsselten Speicherort ohne externe Synchronisation verwenden. Das Skript legt fehlende Unterordner an und übernimmt die dort geltenden Zugriffsrechte.
 
 ```powershell
-$scriptFile = Join-Path $env:LOCALAPPDATA 'TeamsLabelReport\9bef443\Get-M365GroupLabels.ps1'
+$scriptFile = Join-Path $env:LOCALAPPDATA 'TeamsLabelReport\4eaccb3\Get-M365GroupLabels.ps1'
 $output = Join-Path $env:LOCALAPPDATA 'TeamsLabelReport\Berichte'
 if (!(Test-Path -LiteralPath $scriptFile -PathType Leaf)) { throw "Skript fehlt: $scriptFile" }
 & $scriptFile -CheckOnly -OutputDirectory $output
 ```
 
 Erst nach **„Lokale Prüfung erfolgreich“** mit 3.3 fortfahren. Der Test lädt das Modul, prüft die benötigten Befehle und öffnet eine temporäre Prüfdatei, die beim Schließen gelöscht wird. Die Mandantenberechtigungen werden erst beim tatsächlichen Lauf geprüft.
+
+#### Meldung „Methodenaufruf wird nur für Kerntypen in diesem Sprachmodus unterstützt“
+
+Direkt nach dem Fehler die Position abfragen. Die Ausgabe kann interne Pfade enthalten.
+
+```powershell
+$lastFailure = $Error[0]
+$ExecutionContext.SessionState.LanguageMode
+$lastFailure.ScriptStackTrace
+$lastFailure.InvocationInfo.PositionMessage
+```
+
+Die ältere Revision 9bef443 scheitert unter `ConstrainedLanguage` bereits bei der Pfadauflösung. Schritt 2 mit dieser Anleitung wiederholen und in Schritt 3.2 den **neuen Skriptpfad** setzen. Die neue Version zeigt beim lokalen Test den Sprachmodus an. Die Berichtslogik wurde in diesem Modus mit simulierten Graph-Antworten und bereits geladenem Modul geprüft.
+
+Das Microsoft-Modul muss auf dem jeweiligen Gerät selbst geladen und ausgeführt werden dürfen. Verweist der Fehler auf Moduldateien, die IT um Prüfung der freigegebenen Modulversion und der Anwendungssteuerung bitten. Keine Sicherheitsrichtlinien ändern. Siehe [PowerShell-Sprachmodi](https://learn.microsoft.com/powershell/module/microsoft.powershell.core/about/about_language_modes).
 
 #### Wenn PowerShell das Modul findet, aber nicht laden kann
 
@@ -99,7 +114,7 @@ try {
         Format-List Name, Version, Path
 } catch {
     $_ | Format-List Exception, FullyQualifiedErrorId, CategoryInfo, ScriptStackTrace -Force
-    $_.Exception.ToString()
+    $_.Exception.Message
 }
 ```
 
