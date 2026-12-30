@@ -39,6 +39,18 @@
     1 bis 365 durchsucht verfügbare Entra-Ereignisse. Aufbewahrung und protokollierte
     Felder begrenzen die Aussagekraft. Der letzte Treffer ist ein Hinweis auf eine
     Zuweisung. Ein fehlender Treffer sagt nichts über das Alter des Labels aus.
+.PARAMETER OutputDirectory
+    Vorhandener Ausgabeordner für beide Berichte mit automatischem Dateinamen.
+    Alternativ CsvPath angeben.
+.PARAMETER BatchSize
+    Anzahl der Besitzerabfragen je Graph-Batch (1 bis 20).
+.PARAMETER MaxRetries
+    Zusätzliche Versuche bei HTTP 429, 503 und 504 nach der SDK-Verarbeitung.
+.PARAMETER EnableCheckpoint
+    Speichert Besitzer je Batch im Ausgabeordner. Die JSONL-Datei enthält Personendaten.
+.PARAMETER ResumeFrom
+    Lokale JSONL-Datei eines früheren Laufs. Übernimmt dessen Besitzerstand und
+    erzeugt einen neuen Checkpoint. Nur eigene vertrauenswürdige Dateien verwenden.
 .PARAMETER CsvPath
     Ziel für CSV und gleichnamige HTML-Datei. Standard ist das Benutzerprofil mit
     Zeitstempel im Dateinamen. Vorhandene Dateien werden nicht überschrieben.
@@ -67,21 +79,196 @@ param(
     [switch]$TeamsOnly,
     [ValidateRange(0,365)] [int]$AuditDays = 0,
     [string]$CsvPath,
-    [string]$ClientId
+    [string]$ClientId,
+    [string]$OutputDirectory,
+    [ValidateRange(1,20)] [int]$BatchSize = 20,
+    [ValidateRange(0,10)] [int]$MaxRetries = 5,
+    [switch]$EnableCheckpoint,
+    [string]$ResumeFrom
 )
 $ErrorActionPreference = 'Stop'
-if (!$CsvPath) { $CsvPath = Join-Path $HOME ("Teams-Labels-" + (Get-Date -Format yyyyMMdd-HHmmss) + ".csv") }
+if ($OutputDirectory -and $CsvPath) { throw 'OutputDirectory und CsvPath schließen sich aus.' }
+if (!$CsvPath) {
+    if (!$OutputDirectory) { $OutputDirectory = $HOME }
+    $CsvPath = Join-Path $OutputDirectory ("Teams-Labels-" + (Get-Date -Format yyyyMMdd-HHmmss) + ".csv")
+}
 $CsvPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($CsvPath)
 if ([IO.Path]::GetExtension($CsvPath) -ine '.csv') { throw 'Bitte einen CSV-Dateinamen angeben.' }
+$directory = [IO.Path]::GetDirectoryName($CsvPath)
+if (!(Test-Path -LiteralPath $directory -PathType Container)) { throw "Ordner fehlt: $directory" }
 $htmlPath = [IO.Path]::ChangeExtension($CsvPath, '.html')
 foreach ($path in $CsvPath,$htmlPath) {
     if (Test-Path -LiteralPath $path) { throw "Datei existiert bereits: $path" }
 }
 $base = 'https://graph.microsoft.com/v1.0'
 
+# Graph kann den gesamten Request oder einzelne Antworten im Batch drosseln.
+function Get-RetryDelay($Headers, [int]$Attempt) {
+    $delay = [math]::Min(120, [math]::Pow(2, $Attempt + 1))
+    $seconds = 0
+    $date = [datetimeoffset]::MinValue
+    $value = [string]$Headers.'Retry-After'
+    if ([int]::TryParse($value, [ref]$seconds)) { return [math]::Max(1,$seconds) }
+    if ([datetimeoffset]::TryParse($value, [ref]$date)) {
+        return [math]::Max(1.0, [math]::Ceiling(($date - [datetimeoffset]::UtcNow).TotalSeconds))
+    }
+    return $delay
+}
+
+function Invoke-ReportRequest([string]$Uri, [string]$Body) {
+    $options = @{
+        Uri = $Uri
+        Method = 'GET'
+        OutputType = 'HttpResponseMessage'
+        SkipHttpErrorCheck = $true
+    }
+    if ($Body) {
+        $options.Method = 'POST'
+        $options.Body = $Body
+        $options.ContentType = 'application/json'
+    }
+    for ($attempt = 0; ; $attempt++) {
+        $response = Invoke-MgGraphRequest @options
+        try {
+            $code = [int]$response.StatusCode
+            if ($code -eq 200) {
+                $json = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+                return ConvertFrom-Json -InputObject $json -AsHashtable
+            }
+            if ($code -notin 429,503,504 -or $attempt -ge $MaxRetries) {
+                throw "Graph HTTP $code nach $($attempt+1) Versuch(en)."
+            }
+            $delay = Get-RetryDelay @{'Retry-After'=[string]$response.Headers.RetryAfter} $attempt
+        } finally {
+            $response.Dispose()
+        }
+        Write-Warning "Graph HTTP $code. Neuer Versuch in $delay s."
+        Start-Sleep -Seconds $delay
+    }
+}
+
+# Antworten können in beliebiger Reihenfolge eintreffen. Die Gruppen-ID dient
+# als Korrelations-ID. Nur fehlgeschlagene Teilanfragen erneut senden.
+function Get-OwnerBatch([string[]]$Ids) {
+    $pending = $Ids
+    for ($attempt = 0; $pending.Count; $attempt++) {
+        $requests = @(foreach ($id in $pending) {
+            @{ id=$id; method='GET'; url="/groups/$id/owners?`$select=id,displayName,mail,userPrincipalName" }
+        })
+        $body = ConvertTo-Json -InputObject @{requests=$requests} -Depth 5 -Compress
+        $batch = Invoke-ReportRequest "$base/`$batch" $body
+        if (!$batch.responses) { throw 'Batch ohne Antworten. Ausführung abgebrochen.' }
+        $byId = @{}
+        foreach ($part in $batch.responses) { $byId[$part.id] = $part }
+        $retry = [Collections.Generic.List[string]]::new()
+        $delay = 0.0
+        foreach ($id in $pending) {
+            $part = $byId[$id]
+            if ($part.status -eq 401) { throw 'Anmeldung abgelaufen. Bitte erneut anmelden.' }
+            if ((!$part -or $part.status -in 429,503,504) -and $attempt -lt $MaxRetries) {
+                $retry.Add($id)
+                $delay = [math]::Max($delay, [double](Get-RetryDelay $part.headers $attempt))
+                continue
+            }
+            $state = 'Lesefehler'
+            $owners = @()
+            if ($part.status -eq 200 -and $null -ne $part.body.value) {
+                # Folgeseiten vor dem Speichern vollständig lesen.
+                $owners = @($part.body.value)
+                if ($part.body.'@odata.nextLink') {
+                    $owners += @(Get-GraphItems $part.body.'@odata.nextLink')
+                }
+                $state = 'OK'
+                if (!$owners.Count) { $state = 'Keine zurueckgegeben' }
+                elseif ($owners.Where({ !$_.displayName },'First').Count) { $state = 'Details unvollstaendig' }
+            } else {
+                Write-Warning "Besitzer $id nicht lesbar (HTTP $($part.status))."
+            }
+            [pscustomobject]@{
+                Id = $id
+                Status = $state
+                Names = $(foreach ($owner in $owners) {
+                    "$($owner.displayName) <$($owner.userPrincipalName ?? $owner.mail ?? $owner.id)>"
+                }) -join ' | '
+                Ids = $owners.id -join ' | '
+            }
+        }
+        $pending = $retry.ToArray()
+        if ($pending.Count) {
+            Write-Warning "$($pending.Count) Teilanfragen werden in $delay s wiederholt."
+            Start-Sleep -Seconds $delay
+        }
+    }
+}
+
+# Die erste Zeile bindet den lokalen Cache an Mandant, Konto und Anwendung.
+# Der Gruppenbestand wird bei jedem Start neu gelesen. Nur Besitzer werden übernommen.
+function Get-TeamOwners([string[]]$Ids, [string]$Directory) {
+    $cache = @{}
+    $context = Get-MgContext
+    $identity = @{Version=1;Tenant=$context.TenantId;Account=$context.Account;Client=$context.ClientId}
+    $file = $null
+    if ($ResumeFrom) {
+        Write-Warning 'Wiederaufnahme: Bereits gespeicherte Besitzer werden nicht erneut abgefragt.'
+        $file = (Get-Item -LiteralPath $ResumeFrom).FullName
+        $reader = [IO.File]::OpenText($file)
+        try {
+            $header = ConvertFrom-Json -InputObject $reader.ReadLine()
+            foreach ($key in $identity.Keys) {
+                if ($header.$key -ne $identity[$key]) { throw "Checkpoint passt nicht zur Anmeldung ($key)." }
+            }
+            while ($null -ne ($line = $reader.ReadLine())) {
+                if (!$line) { continue }
+                try { $record = ConvertFrom-Json -InputObject $line -ErrorAction Stop }
+                catch {
+                    if (!$reader.EndOfStream) { throw }
+                    Write-Warning 'Unvollständige letzte Checkpoint-Zeile ignoriert.'
+                    break
+                }
+                if ($record.Id -and $record.Status -ne 'Lesefehler') { $cache[$record.Id] = $record }
+            }
+        } finally { $reader.Dispose() }
+    }
+    # Beim Fortsetzen entsteht eine neue Datei. Die Eingabedatei bleibt unverändert.
+    $writer = $null
+    try {
+        if ($EnableCheckpoint -or $ResumeFrom) {
+            $file = Join-Path $Directory "Teams-Owners-$([guid]::NewGuid()).jsonl"
+            $writer = [IO.StreamWriter]::new([IO.File]::Open($file,'CreateNew','Write','Read'))
+            $writer.WriteLine((ConvertTo-Json -InputObject $identity -Compress))
+            foreach ($id in $Ids) {
+                if ($cache[$id]) { $writer.WriteLine((ConvertTo-Json -InputObject $cache[$id] -Compress)) }
+            }
+            $writer.Flush()
+            Write-Host "Checkpoint: $file"
+        }
+        $todo = @(foreach ($id in $Ids) { if (!$cache[$id]) { $id } })
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        for ($offset=0; $offset -lt $todo.Count; $offset += $BatchSize) {
+            $last = [math]::Min($offset + $BatchSize, $todo.Count) - 1
+            $results = Get-OwnerBatch -Ids $todo[$offset..$last]
+            foreach ($result in $results) {
+                $cache[$result.Id] = $result
+                if ($writer -and $result.Status -ne 'Lesefehler') {
+                    $writer.WriteLine((ConvertTo-Json -InputObject $result -Compress))
+                }
+            }
+            if ($writer) { $writer.Flush() }
+            $remaining = $todo.Count - $last - 1
+            $done = $Ids.Count - $remaining
+            $eta = [int]($clock.Elapsed.TotalSeconds * $remaining / ($last+1))
+            Write-Progress -Activity 'Besitzer lesen' -Status "$done / $($Ids.Count)" -SecondsRemaining $eta -PercentComplete (100*$done/$Ids.Count)
+        }
+    } finally {
+        if ($writer) { $writer.Dispose() }
+        Write-Progress -Activity 'Besitzer lesen' -Completed
+    }
+    return $cache
+}
+
 function Get-GraphItems([string]$Uri) {
     while ($Uri) {
-        $page = Invoke-MgGraphRequest -Method GET -Uri $Uri -OutputType Hashtable
+        $page = Invoke-ReportRequest -Uri $Uri
         if ($null -eq $page.value) { throw "Unerwartete Graph-Antwort bei $Uri" }
         $page.value
         $Uri = $page.'@odata.nextLink'
@@ -100,6 +287,10 @@ function Export-TeamReport {
         [string]$HtmlPath
     )
     $count = $rows.Count
+    $ownerIssues = @($rows.Where({ $_.OwnerStatus -ne 'OK' })).Count
+    $ownerNote = "Besitzerangaben prüfen: $ownerIssues"
+    if ($ownerIssues) { Write-Warning $ownerNote }
+    if ($ResumeFrom) { $ownerNote += ' · Enthält Besitzer aus einem früheren Lauf.' }
     $without = $total - $count - $unknown
     $percent = if ($total) { [Math]::Round(100 * $count / $total, 1) } else { 0 }
     $rate = if ($total) { $percent.ToString('0.#',[cultureinfo]'de-DE') + ' %' } else { '–' }
@@ -135,7 +326,12 @@ function Export-TeamReport {
         [Net.WebUtility]::HtmlEncode([string]$Value)
     }
     # EscapeHtml verhindert, dass Gruppentexte den script-Block beenden.
-    $payload = ConvertTo-Json -InputObject @($rows) -Depth 4 -Compress -EscapeHandling EscapeHtml
+    # Spaltennamen nur einmal übertragen. Jede Datenzeile ist ein Array in Spaltenreihenfolge.
+    $packed = @(foreach ($row in $rows) {
+        ,@($row.PSObject.Properties.Value)
+    })
+    $payload = ConvertTo-Json -InputObject $packed -Depth 4 -Compress -EscapeHandling EscapeHtml
+    $packed = $null
     $headings = ConvertTo-Json -InputObject $fields -Compress -EscapeHandling EscapeHtml
     $auditNote = if ($AuditDays) { "Auditzeitraum: $AuditDays Tage. Treffer sind Hinweise auf die letzte erkennbare Zuweisung." }
     @"
@@ -173,16 +369,18 @@ mark{background:#def5ee;color:#075e50;padding:2px 7px;border-radius:4px}dl{white
 </tr></thead><tbody></tbody></table></div>
 <footer><span id="status" role="status"></span><label>Pro Seite <select id="size"><option>25</option><option>50</option><option>100</option></select></label>
 <button id="prev">Zurück</button><button id="next">Weiter</button></footer></main>
-<p><small>Teamnamen anklicken für alle Details. Die Quote bezieht sich immer auf die gesamte Organisation. $auditNote</small></p>
+<p><small>$ownerNote<br>Teamnamen anklicken für alle Details. Die Quote bezieht sich immer auf die gesamte Organisation. $auditNote</small></p>
 <noscript>Für die interaktive Liste bitte JavaScript aktivieren oder die CSV öffnen.</noscript>
 <script>
-const rows = $payload;
 const fields = $headings;
+const columns = Object.keys(fields);
+const rows = ($payload).map(values => Object.fromEntries(columns.map((name,i)=>[name,values[i]])));
 const el = id => document.getElementById(id);
 const query = el('query'), label = el('label'), body = document.querySelector('tbody');
 const headers = document.querySelectorAll('th button');
 const collator = new Intl.Collator('de',{numeric:true,sensitivity:'base'});
-const index = rows.map(r => Object.values(r).join(' ').toLowerCase());
+const index = new WeakMap();
+let sortedBy;
 const labelOf = r => r.LabelName || r.LabelId || 'Unbekannt';
 for(const name of [...new Set(rows.map(labelOf))].sort(collator.compare)) label.add(new Option(name,name));
 let page = 0, key = 'Name', direction = 1, results = [];
@@ -235,8 +433,16 @@ function render(){
 function refresh(){
     page = 0;
     const term = query.value.trim().toLowerCase();
-    results = rows.filter((r,i) => (!label.value || labelOf(r)===label.value) && index[i].includes(term));
-    results.sort((a,b) => direction * collator.compare(a[key] || '',b[key] || ''));
+    if(sortedBy!==key+direction){
+        rows.sort((a,b) => direction * collator.compare(a[key] || '',b[key] || ''));
+        sortedBy = key+direction;
+    }
+    results = rows.filter(r => {
+        if(label.value && labelOf(r)!==label.value) return false;
+        if(!term) return true;
+        if(!index.has(r)) index.set(r,Object.values(r).join(' ').toLowerCase());
+        return index.get(r).includes(term);
+    });
     for(const h of headers) h.parentElement.setAttribute('aria-sort',h.dataset.key===key ? (direction===1?'ascending':'descending') : 'none');
     render();
 }
@@ -248,7 +454,9 @@ for(const h of headers) h.onclick = () => {
 el('prev').onclick = () => {page--;render()};
 el('next').onclick = () => {page++;render()};
 el('reset').onclick = () => {query.value = label.value = '';refresh()};
-query.oninput = label.onchange = el('size').onchange = refresh;
+let timer;
+query.oninput = () => {clearTimeout(timer); timer=setTimeout(refresh,200)};
+label.onchange = el('size').onchange = refresh;
 refresh();
 </script></body></html>
 "@ | Out-File -LiteralPath $htmlPath -Encoding utf8 -NoClobber
@@ -272,17 +480,23 @@ $tenant = (Get-MgContext).TenantId
 # 2. Alle Teams vor der Labelprüfung zählen, damit die Bezugsgröße erhalten bleibt.
 $filter = [uri]::EscapeDataString("groupTypes/any(g:g eq 'Unified')")
 $fields = 'id,displayName,description,mail,visibility,resourceProvisioningOptions,assignedLabels'
-$groups = @(Get-GraphItems "$base/groups?`$filter=$filter&`$select=$fields&`$top=999" |
-    Where-Object { $_.resourceProvisioningOptions -contains 'Team' })
-$total = $groups.Count
+$total = 0
 $unknown = 0
-
 $labels = @{}
-foreach ($group in $groups) {
-    $ids = @($group.assignedLabels.labelId | Where-Object { $_ })
-    if ($ids.Count) { $labels[$group.id] = $ids }
-    elseif ($null -eq $group.assignedLabels -or $group.assignedLabels.Count) { $unknown++ }
+$groups = [Collections.Generic.List[object]]::new()
+Get-GraphItems "$base/groups?`$filter=$filter&`$select=$fields&`$top=999" | ForEach-Object {
+    if ($_.resourceProvisioningOptions -contains 'Team') {
+        $total++
+        $ids = @($_.assignedLabels.labelId | Where-Object { $_ })
+        if ($ids.Count) {
+            $labels[$_.id] = $ids
+            $groups.Add($_)
+        } elseif ($null -eq $_.assignedLabels -or $_.assignedLabels.Count) {
+            $unknown++
+        }
+    }
 }
+Write-Host "$total Teams gefunden, davon $($groups.Count) mit Label."
 # 3. Je Gruppe den jüngsten erfolgreichen Wechsel zur aktuellen Label-ID suchen.
 # Graph liefert Ereignisse nicht zwingend in zeitlicher Reihenfolge.
 $events = @{}
@@ -325,21 +539,10 @@ if ($AuditDays -and $labels.Count) {
 }
 
 # 4. Besitzer nur für Teams im Export abfragen. Fehler pro Team ausweisen.
-$i = 0
+$ownerCache = Get-TeamOwners -Ids @($labels.Keys) -Directory $directory
 $rows = @(foreach ($group in $groups) {
     $id = $group.id
-    if (!$labels[$id]) { continue }
-    Write-Progress -Activity 'Besitzer lesen' -Status $group.displayName -PercentComplete (100 * $i++ / $labels.Count)
-    $owners = @()
-    $ownerState = 'OK'
-    try {
-        $owners = @(Get-GraphItems "$base/groups/$id/owners?`$select=id,displayName,mail,userPrincipalName")
-        if (!$owners.Count) { $ownerState = 'Keine zurueckgegeben' }
-        elseif ($owners.Where({ !$_.displayName },'First').Count) { $ownerState = 'Details unvollstaendig' }
-    } catch {
-        $ownerState = 'Lesefehler'
-        Write-Warning "Besitzer $id : $_"
-    }
+    $ownerInfo = $ownerCache[$id]
     $hit = $events[$id]
     [pscustomobject]@{
         TenantId = $tenant
@@ -352,11 +555,9 @@ $rows = @(foreach ($group in $groups) {
         LabelStatus = 'Mit Label'
         LabelName = $group.assignedLabels.displayName -join ' | '
         LabelId = $labels[$id] -join ' | '
-        OwnerStatus = $ownerState
-        Owners = ($owners | ForEach-Object {
-            "$($_.displayName) <$($_.userPrincipalName ?? $_.mail ?? $_.id)>"
-        }) -join ' | '
-        OwnerIds = $owners.id -join ' | '
+        OwnerStatus = $ownerInfo.Status
+        Owners = $ownerInfo.Names
+        OwnerIds = $ownerInfo.Ids
         AuditStatus = if ($hit) { 'Treffer' } elseif ($labels[$id]) { $auditState } else { 'Entfaellt' }
         AuditTimeUtc = if ($hit) { $hit.Time.UtcDateTime.ToString('o') }
         AuditActor = $hit.Actor
@@ -364,7 +565,10 @@ $rows = @(foreach ($group in $groups) {
         AuditEventId = $hit.Id
     }
 })
-Write-Progress -Activity 'Besitzer lesen' -Completed
+$groups.Clear()
+$ownerCache.Clear()
+$labels.Clear()
+$events.Clear()
 
 $reportParameters = @{
     Rows       = $rows
