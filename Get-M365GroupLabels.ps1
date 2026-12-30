@@ -1,5 +1,4 @@
 #requires -Version 7.2
-#requires -Modules Microsoft.Graph.Authentication
 
 <#
 .SYNOPSIS
@@ -27,6 +26,9 @@
     Label-ID werden exportiert. Fehlende Labeldaten werden separat gezählt.
     Die Berichte enthalten personenbezogene Daten. Vor dem Teilen Zugriff prüfen.
 
+.PARAMETER CheckOnly
+    Prüft den Import des Graph-Moduls und den Schreibzugriff auf den Ausgabeordner
+    ohne Anmeldung und ohne Bericht. Erstellt fehlende Ordner und eine temporäre Prüfdatei.
 .PARAMETER TenantId
     Mandanten-ID oder Domäne. Ohne Angabe entscheidet die interaktive Anmeldung.
 .PARAMETER ClientId
@@ -40,7 +42,7 @@
     Felder begrenzen die Aussagekraft. Der letzte Treffer ist ein Hinweis auf eine
     Zuweisung. Ein fehlender Treffer sagt nichts über das Alter des Labels aus.
 .PARAMETER OutputDirectory
-    Vorhandener Ausgabeordner für beide Berichte mit automatischem Dateinamen.
+    Ausgabeordner für beide Berichte. Fehlende Ordner werden angelegt.
     Alternativ CsvPath angeben.
 .PARAMETER BatchSize
     Anzahl der Besitzerabfragen je Graph-Batch (1 bis 20).
@@ -75,6 +77,7 @@
 #>
 [CmdletBinding()]
 param(
+    [switch]$CheckOnly,
     [string]$TenantId,
     [switch]$TeamsOnly,
     [ValidateRange(0,365)] [int]$AuditDays = 0,
@@ -95,10 +98,49 @@ if (!$CsvPath) {
 $CsvPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($CsvPath)
 if ([IO.Path]::GetExtension($CsvPath) -ine '.csv') { throw 'Bitte einen CSV-Dateinamen angeben.' }
 $directory = [IO.Path]::GetDirectoryName($CsvPath)
-if (!(Test-Path -LiteralPath $directory -PathType Container)) { throw "Ordner fehlt: $directory" }
+
 $htmlPath = [IO.Path]::ChangeExtension($CsvPath, '.html')
 foreach ($path in $CsvPath,$htmlPath) {
     if (Test-Path -LiteralPath $path) { throw "Datei existiert bereits: $path" }
+}
+# Expliziter Import zeigt bei einem defekten oder blockierten Modul die konkrete Ursache.
+$moduleName = 'Microsoft.Graph.Authentication'
+$graphModule = Get-Module -Name $moduleName | Select-Object -First 1
+if (!$graphModule) {
+    $available = @(Get-Module -Name $moduleName -ListAvailable)
+    if (!$available.Count) {
+        throw "$moduleName ist in dieser PowerShell-Sitzung nicht auffindbar. Über die IT bereitstellen lassen oder bei freigegebener PSGallery ausführen: Install-Module $moduleName -Scope CurrentUser"
+    }
+    try {
+        $graphModule = Import-Module -Name $moduleName -PassThru -ErrorAction Stop
+    } catch {
+        $paths = $available.Path -join [Environment]::NewLine
+        throw "$moduleName gefunden, aber Import fehlgeschlagen.`n$paths`n$($_.Exception.Message)`nDetails in einer frischen PowerShell: Import-Module $moduleName -Verbose -ErrorAction Stop"
+    }
+}
+foreach ($command in 'Connect-MgGraph','Get-MgContext','Invoke-MgGraphRequest') {
+    if (!$graphModule.ExportedCommands.ContainsKey($command)) {
+        throw "Das geladene Modul $($graphModule.Path) stellt $command nicht bereit. Import in einer neuen Sitzung prüfen."
+    }
+}
+
+try {
+    [void][IO.Directory]::CreateDirectory($directory)
+    if ($CheckOnly) {
+        $probe = Join-Path $directory ([IO.Path]::GetRandomFileName())
+        $stream = [IO.FileStream]::new($probe, 'CreateNew', 'Write', 'None', 4096, [IO.FileOptions]::DeleteOnClose)
+        $stream.Dispose()
+    }
+} catch {
+    throw "Ausgabeordner '$directory' konnte nicht angelegt oder geprüft werden. $($_.Exception.Message)"
+}
+if ($CheckOnly) {
+    Write-Output "PowerShell $($PSVersionTable.PSVersion)"
+    Write-Output "Modul geladen: $moduleName $($graphModule.Version)"
+    Write-Output "Modulpfad: $($graphModule.Path)"
+    Write-Output "Ausgabeordner beschreibbar: $directory"
+    Write-Output 'Lokale Prüfung erfolgreich. Keine Anmeldung oder Graph-Abfrage durchgeführt.'
+    return
 }
 $base = 'https://graph.microsoft.com/v1.0'
 
