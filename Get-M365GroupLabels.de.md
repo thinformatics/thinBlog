@@ -29,11 +29,11 @@ Die Anwendung kann mehr lesen, als der Bericht ausgibt. Vor Freigabe den [Berech
 
 **Ziel dieses Schritts** ist eine lokale, geprüfte Kopie von `Get-M365GroupLabels.ps1`. Es wird nur die Skriptdatei heruntergeladen. Die Modulinstallation und der erste Lauf folgen in Schritt 3. Wer das Skript bereits von der IT erhalten hat, kann mit Schritt 3 beginnen und dort den bereitgestellten Pfad einsetzen.
 
-Auf einem zugelassenen Windows-Rechner **PowerShell 7** mit `pwsh -NoProfile` öffnen. Den gesamten folgenden Block kopieren. Der Block legt einen versionsbezogenen Ordner im lokalen Benutzerprofil an. Bei wiederholter Ausführung prüft er die vorhandene Datei erneut. Die Ausgabe nennt den vollständigen Pfad, beide Prüfsummen und den Signaturstatus.
+Auf einem zugelassenen Windows-Rechner **PowerShell 7** mit `pwsh -NoProfile` öffnen. Den gesamten folgenden Block kopieren. Der Block legt einen festen Ordner `%LOCALAPPDATA%\TeamsLabelReport` im lokalen Benutzerprofil an. Bei wiederholter Ausführung prüft er die vorhandene Datei erneut. Die Ausgabe nennt den vollständigen Pfad, beide Prüfsummen und den Signaturstatus.
 
 ```powershell
 $revision = '4eaccb3eb06ade831297f63ccb8ae07da9d859f4'
-$stage = Join-Path $env:LOCALAPPDATA 'TeamsLabelReport\4eaccb3'
+$stage = Join-Path $env:LOCALAPPDATA 'TeamsLabelReport'
 New-Item -Path $stage -ItemType Directory -Force -ErrorAction Stop | Out-Null
 $scriptFile = Join-Path $stage 'Get-M365GroupLabels.ps1'
 if (!(Test-Path -LiteralPath $scriptFile)) {
@@ -51,11 +51,11 @@ Get-AuthenticodeSignature -LiteralPath $scriptFile |
     Format-List Path, Status, StatusMessage
 ```
 
-**Erwartetes Ergebnis** ist `OK – Prüfsumme stimmt überein.` und für die veröffentlichte Datei `NotSigned`. Das selbst erstellte Berichtsskript hat keine Herausgebersignatur. Die Signaturen des Microsoft-Moduls sind davon unabhängig. Bei abweichendem Hash nicht fortfahren. Der Hash gilt für die Raw-Datei mit LF-Zeilenenden.
+**Erwartetes Ergebnis** ist `OK – Prüfsumme stimmt überein.` und für die veröffentlichte Datei `NotSigned`. Das selbst erstellte Berichtsskript hat keine Herausgebersignatur. Die Signaturen des Microsoft-Moduls sind davon unabhängig. Bei abweichendem Hash nicht fortfahren. Für ein genehmigtes Update die bisherige Datei zunächst sichern und umbenennen, dann den Download wiederholen. Der Hash gilt für die Raw-Datei mit LF-Zeilenenden.
 
 **Bei getrennter Beschaffung** prüft die IT Quelltext, Anmeldung, Graph-Aufrufe und lokale Ausgaben. Revision und SHA-256 über einen unabhängigen, intern freigegebenen Kanal bestätigen. Nur freigegebene Artefakte übertragen und Hash am Ziel erneut prüfen. Bei Signaturpflicht das Skript intern signieren lassen und den neuen Hash sowie die Vertrauenskette verifizieren. Sicherheitsrichtlinien beibehalten. Auf dem Zielrechner ist dann kein GitHub-Zugang nötig.
 
-## 3. Modul vorbereiten, lokal testen und Bericht starten
+## 3. Modul installieren und Bericht starten
 
 ### 3.1 Microsoft-Modul einmalig installieren
 
@@ -66,7 +66,7 @@ Die folgenden Schritte auf dem **ausführenden Rechner unter dem späteren Benut
 Get-Module Microsoft.Graph.Authentication -ListAvailable | Format-List Name, Version, Path
 ```
 
-Ist bereits eine freigegebene Version aufgeführt, direkt bei 3.2 weitermachen. Bleibt die Modulliste leer und ist die PowerShell Gallery zugelassen, das Modul einmalig installieren.
+Ist bereits eine freigegebene Version aufgeführt, eine der Varianten 3.2 oder 3.3 wählen. Bleibt die Modulliste leer und ist die PowerShell Gallery zugelassen, das Modul einmalig installieren.
 
 ```powershell
 Install-Module -Name Microsoft.Graph.Authentication -Scope CurrentUser -Repository PSGallery -ErrorAction Stop
@@ -74,67 +74,50 @@ Install-Module -Name Microsoft.Graph.Authentication -Scope CurrentUser -Reposito
 
 Alternativ stellt die IT das geprüfte Modul einschließlich Abhängigkeiten über die interne Softwareverteilung bereit. Für die Beschaffung kann sie `Save-Module` mit der freigegebenen Version nutzen. Das Speichern allein installiert das Modul noch nicht. Bei umgeleiteten Dokumentenordnern kann auch eine CurrentUser-Installation auf einer Netzwerkfreigabe liegen.
 
-### 3.2 Ohne Anmeldung prüfen
+### 3.2 Bericht ohne Audit erstellen (Standard)
 
-In einer neuen PowerShell 7 mit `pwsh -NoProfile` diesen Block ausführen. Die folgenden Beispiele für den Bericht in **derselben Sitzung** ausführen. Bei interner Verteilung den ersten Pfad ersetzen. Für die Berichte einen zugriffsbeschränkten, verschlüsselten Speicherort ohne externe Synchronisation verwenden. Das Skript legt fehlende Unterordner an und übernimmt die dort geltenden Zugriffsrechte.
+**Eine Variante auswählen.** Für die aktuelle Label-Abdeckung und die Besitzer genügt dieser Abschnitt. Für zusätzliche Informationen zur Zuweisung stattdessen direkt den Block in 3.3 verwenden.
+
+In PowerShell 7 die Beispieldomäne durch den eigenen Mandanten ersetzen. Bei interner Verteilung den Skriptpfad anpassen. Für die Berichte einen geschützten Speicherort ohne externe Synchronisation verwenden. Das Skript legt fehlende Unterordner an. Bei der Anmeldung Konto, Organisation, App und angeforderte Rechte prüfen.
 
 ```powershell
-$scriptFile = Join-Path $env:LOCALAPPDATA 'TeamsLabelReport\4eaccb3\Get-M365GroupLabels.ps1'
+$scriptFile = Join-Path $env:LOCALAPPDATA 'TeamsLabelReport\Get-M365GroupLabels.ps1'
 $output = Join-Path $env:LOCALAPPDATA 'TeamsLabelReport\Berichte'
-if (!(Test-Path -LiteralPath $scriptFile -PathType Leaf)) { throw "Skript fehlt: $scriptFile" }
-& $scriptFile -CheckOnly -OutputDirectory $output
-```
-
-Erst nach **„Lokale Prüfung erfolgreich“** mit 3.3 fortfahren. Der Test lädt das Modul, prüft die benötigten Befehle und öffnet eine temporäre Prüfdatei, die beim Schließen gelöscht wird. Die Mandantenberechtigungen werden erst beim tatsächlichen Lauf geprüft.
-
-#### Meldung „Methodenaufruf wird nur für Kerntypen in diesem Sprachmodus unterstützt“
-
-Direkt nach dem Fehler die Position abfragen. Die Ausgabe kann interne Pfade enthalten.
-
-```powershell
-$lastFailure = $Error[0]
-$ExecutionContext.SessionState.LanguageMode
-$lastFailure.ScriptStackTrace
-$lastFailure.InvocationInfo.PositionMessage
-```
-
-Die ältere Revision 9bef443 scheitert unter `ConstrainedLanguage` bereits bei der Pfadauflösung. Schritt 2 mit dieser Anleitung wiederholen und in Schritt 3.2 den **neuen Skriptpfad** setzen. Die neue Version zeigt beim lokalen Test den Sprachmodus an. Die Berichtslogik wurde in diesem Modus mit simulierten Graph-Antworten und bereits geladenem Modul geprüft.
-
-Das Microsoft-Modul muss auf dem jeweiligen Gerät selbst geladen und ausgeführt werden dürfen. Verweist der Fehler auf Moduldateien, die IT um Prüfung der freigegebenen Modulversion und der Anwendungssteuerung bitten. Keine Sicherheitsrichtlinien ändern. Siehe [PowerShell-Sprachmodi](https://learn.microsoft.com/powershell/module/microsoft.powershell.core/about/about_language_modes).
-
-#### Wenn PowerShell das Modul findet, aber nicht laden kann
-
-`Get-Module -ListAvailable` zeigt auffindbare Dateien. Den tatsächlichen Import in einer frischen Sitzung separat testen. Die ältere Skriptversion kann auch bei Importfehlern eine allgemeine Meldung zu `#requires` anzeigen.
-
-```powershell
-Get-ExecutionPolicy -List | Format-List Scope, ExecutionPolicy
-$ExecutionContext.SessionState.LanguageMode
-try {
-    Import-Module Microsoft.Graph.Authentication -PassThru -ErrorAction Stop |
-        Format-List Name, Version, Path
-} catch {
-    $_ | Format-List Exception, FullyQualifiedErrorId, CategoryInfo, ScriptStackTrace -Force
-    $_.Exception.Message
-}
-```
-
-- Bei einer Herausgeberabfrage die betroffene Datei und die Freigabe mit der IT prüfen. Keine pauschale dauerhafte Vertrauensentscheidung treffen. Bei abgelehnter Ausführung kann der Import scheitern.
-- Bei einem Netzwerkpfad die [PowerShell-Ausführungsrichtlinie](https://learn.microsoft.com/powershell/module/microsoft.powershell.core/about/about_execution_policies) und Anwendungssteuerung von der IT prüfen lassen. Eine verwaltete lokale Modulinstallation kann die IT bereitstellen. Keine Richtlinien umgehen.
-- Bei einem Fehler der IT die erste konkrete Importmeldung, Version und Modulpfad mitteilen. Interne Pfade und Benutzernamen vor externer Weitergabe entfernen.
-
-### 3.3 Bericht ohne Audit erstellen
-
-Die Beispieldomäne durch den eigenen Mandanten ersetzen. Eine eigene App-Registrierung ist optional. Bei der Anmeldung Konto, Organisation, App und angeforderte Rechte prüfen.
-
-```powershell
-$tenant = 'contoso.onmicrosoft.com'
 $params = @{
-    TenantId = $tenant
+    TenantId = 'contoso.onmicrosoft.com'
     OutputDirectory = $output
     # ClientId = 'Hier die freigegebene Anwendungs-ID einsetzen'
 }
 & $scriptFile @params | Out-Null
 ```
+
+### 3.3 Bericht mit Audit erstellen (optional)
+
+Diesen Block **anstelle von 3.2** ausführen. Er erstellt denselben Bericht und sucht zusätzlich in den letzten 30 Tagen nach Zuweisungen des aktuellen Labels. Das Beispiel ist vollständig. Die Beispieldomäne und bei Bedarf die Pfade anpassen.
+
+**Zusätzliche Voraussetzung** ist die delegierte Graph-Berechtigung `AuditLog.Read.All` mit Admin-Zustimmung für die verwendete App. Das angemeldete Konto benötigt eine geeignete Entra-Rolle, beispielsweise **Reports Reader**. Die Abfrage der [Verzeichnisereignisse](https://learn.microsoft.com/graph/api/directoryaudit-list?view=graph-rest-1.0) kann in großen Mandanten länger dauern. Für einen kürzeren Zeitraum etwa `AuditDays = 7` setzen.
+
+```powershell
+$scriptFile = Join-Path $env:LOCALAPPDATA 'TeamsLabelReport\Get-M365GroupLabels.ps1'
+$output = Join-Path $env:LOCALAPPDATA 'TeamsLabelReport\Berichte'
+$params = @{
+    TenantId = 'contoso.onmicrosoft.com'
+    OutputDirectory = $output
+    AuditDays = 30
+    # ClientId = 'Hier die freigegebene Anwendungs-ID einsetzen'
+}
+& $scriptFile @params | Out-Null
+```
+
+Im HTML-Bericht einen Teamnamen anklicken, um die Auditdetails zu sehen. In der CSV stehen sie in eigenen Spalten. `AuditStatus` hilft bei der Auswertung.
+
+| Status | Bedeutung |
+| --- | --- |
+| Treffer | Letzte erkennbare Zuweisung des aktuellen Labels. Zeitpunkt in UTC und ggf. Benutzer oder Anwendung stehen in `AuditTimeUtc` und `AuditActor`. `AuditLabelId` und `AuditEventId` helfen beim Abgleich. |
+| Kein Nachweis | Im verfügbaren Zeitraum war keine passende Änderung erkennbar. Aufbewahrung und protokollierte Felder begrenzen die Aussagekraft. |
+| Lesefehler | Die Auditabfrage ist fehlgeschlagen. Warnmeldung, Berechtigung und Benutzerrolle prüfen. Die aktuelle Label-Abdeckung wird separat ermittelt. |
+
+### Ausgabe beider Varianten
 
 `Out-Null` unterdrückt die Ausgabe der personenbezogenen Ergebnisobjekte in der Konsole. Die Zusammenfassung und die Dateipfade bleiben sichtbar. Die Berichte heißen `Teams-Labels-yyyyMMdd-HHmmss.csv` und `.html`. Ohne Pfadangabe wird das Benutzerprofil verwendet.
 
@@ -157,7 +140,7 @@ Für einen langen Lauf kann ein lokaler Zwischenstand sinnvoll sein. Standardmä
 
 - `BatchSize` akzeptiert 1 bis 20 Anfragen. Bei HTTP 429, 503 und 504 wartet das Skript gemäß Retry-After oder mit wachsendem Abstand. `MaxRetries` (0 bis 10) zählt zusätzliche Versuche nach der SDK-Verarbeitung. Jede Teilanfrage unterliegt den [Graph-Limits](https://learn.microsoft.com/graph/throttling#throttling-and-batching).
 - Die angezeigte Datei `Teams-Owners-<GUID>.jsonl` enthält Kontokennung, Mandant, App-ID und Besitzerangaben im Klartext. Sie bleibt auch nach Erfolg erhalten. Wie die Berichte schützen, nur eigene geprüfte Dateien verwenden und nach interner Aufbewahrungsregel löschen.
-- Nach Abbruch denselben Mandanten, Benutzer und dieselbe App verwenden. Bei einer neuen Sitzung zuerst die Variablen aus Abschnitt 3 erneut setzen. Den konkreten Dateinamen aus dem Lauf einsetzen.
+- Nach Abbruch denselben Mandanten, Benutzer und dieselbe App verwenden. Bei einer neuen Sitzung zuerst den Block aus 3.2 oder 3.3 bis einschließlich der schließenden Klammer von `$params` ausführen und die letzte Aufrufzeile weglassen. Den konkreten Dateinamen aus dem Lauf einsetzen.
 
 ```powershell
 $checkpoint = Join-Path $output 'Teams-Owners-HIER-GUID-EINSETZEN.jsonl'
@@ -181,5 +164,4 @@ Disconnect-MgGraph | Out-Null
 - Mandanten-ID und Anzahl der CSV-Zeilen mit der Zusammenfassung abgleichen. Keine Zeilen bei null gelabelten Teams sind korrekt. Bei unerwartet null Teams oder unbekanntem Status Berechtigungen, Lizenz und Vergleichsbestand prüfen.
 - Bei OwnerStatus ungleich OK die betroffenen Gruppen kontrollieren. Fehlende Rückgaben belegen keine Besitzerlosigkeit. Die [Graph-v1.0-Schnittstelle](https://learn.microsoft.com/graph/api/group-list-owners?view=graph-rest-1.0) kann bei bestimmten Besitzertypen eingeschränkt sein.
 - Bei 401 oder 403 Anmeldung und genehmigte Berechtigungen prüfen. Bei anhaltender Drosselung später fortsetzen. Nach einem Abbruch nur vollständig erzeugte und geprüfte Berichte verwenden.
-- Optional mit separater Freigabe `-AuditDays 7` hinzufügen. Dies kann viele [Verzeichnisereignisse](https://learn.microsoft.com/graph/api/directoryaudit-list?view=graph-rest-1.0) einlesen. Ein Treffer ist ein Hinweis. Fehlende Ereignisse erlauben keine Aussage über Zeitpunkt oder Zuweisenden.
 - Sitzung schließen. Ausgaben, Zwischenstände und etwaige Konsolenprotokolle gemäß Schutzbedarf behandeln. Für Updates eine neue Revision prüfen und freigeben.
