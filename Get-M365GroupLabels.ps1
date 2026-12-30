@@ -95,11 +95,15 @@ if (!$CsvPath) {
     if (!$OutputDirectory) { $OutputDirectory = $HOME }
     $CsvPath = Join-Path $OutputDirectory ("Teams-Labels-" + (Get-Date -Format yyyyMMdd-HHmmss) + ".csv")
 }
-$CsvPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($CsvPath)
-if ([IO.Path]::GetExtension($CsvPath) -ine '.csv') { throw 'Bitte einen CSV-Dateinamen angeben.' }
-$directory = [IO.Path]::GetDirectoryName($CsvPath)
+$constrained = $ExecutionContext.SessionState.LanguageMode -eq 'ConstrainedLanguage'
+if ($constrained) {
+    Write-Verbose 'ConstrainedLanguage aktiv. Die lokale Richtlinie muss das Graph-Modul zulassen.'
+}
+if ($CsvPath -notmatch '\.csv$') { throw 'Bitte einen CSV-Dateinamen angeben.' }
+$directory = Split-Path -Path $CsvPath -Parent
+if (!$directory) { $directory = '.' }
 
-$htmlPath = [IO.Path]::ChangeExtension($CsvPath, '.html')
+$htmlPath = $CsvPath -replace '\.csv$', '.html'
 foreach ($path in $CsvPath,$htmlPath) {
     if (Test-Path -LiteralPath $path) { throw "Datei existiert bereits: $path" }
 }
@@ -119,22 +123,26 @@ if (!$graphModule) {
     }
 }
 foreach ($command in 'Connect-MgGraph','Get-MgContext','Invoke-MgGraphRequest') {
-    if (!$graphModule.ExportedCommands.ContainsKey($command)) {
+    if ($graphModule.ExportedCommands.Keys -notcontains $command) {
         throw "Das geladene Modul $($graphModule.Path) stellt $command nicht bereit. Import in einer neuen Sitzung prüfen."
     }
 }
 
 try {
-    [void][IO.Directory]::CreateDirectory($directory)
+    if (!(Test-Path -LiteralPath $directory -PathType Container)) {
+        New-Item -Path $directory -ItemType Directory -Force | Out-Null
+    }
+    $directory = (Resolve-Path -LiteralPath $directory).ProviderPath
     if ($CheckOnly) {
-        $probe = Join-Path $directory ([IO.Path]::GetRandomFileName())
-        $stream = [IO.FileStream]::new($probe, 'CreateNew', 'Write', 'None', 4096, [IO.FileOptions]::DeleteOnClose)
-        $stream.Dispose()
+        $probe = Join-Path $directory "teams-test-$([guid]::NewGuid()).tmp"
+        $created = New-Item -Path $probe -ItemType File -ErrorAction Stop
+        Remove-Item -LiteralPath $created.FullName -ErrorAction Stop
     }
 } catch {
     throw "Ausgabeordner '$directory' konnte nicht angelegt oder geprüft werden. $($_.Exception.Message)"
 }
 if ($CheckOnly) {
+    Write-Output "Sprachmodus: $($ExecutionContext.SessionState.LanguageMode)"
     Write-Output "PowerShell $($PSVersionTable.PSVersion)"
     Write-Output "Modul geladen: $moduleName $($graphModule.Version)"
     Write-Output "Modulpfad: $($graphModule.Path)"
@@ -146,13 +154,14 @@ $base = 'https://graph.microsoft.com/v1.0'
 
 # Graph kann den gesamten Request oder einzelne Antworten im Batch drosseln.
 function Get-RetryDelay($Headers, [int]$Attempt) {
-    $delay = [math]::Min(120, [math]::Pow(2, $Attempt + 1))
-    $seconds = 0
-    $date = [datetimeoffset]::MinValue
+    $delay = @(2,4,8,16,32,64,120,120,120,120,120)[$Attempt]
     $value = [string]$Headers.'Retry-After'
-    if ([int]::TryParse($value, [ref]$seconds)) { return [math]::Max(1,$seconds) }
-    if ([datetimeoffset]::TryParse($value, [ref]$date)) {
-        return [math]::Max(1.0, [math]::Ceiling(($date - [datetimeoffset]::UtcNow).TotalSeconds))
+    if ($value -match '^\d+$') { return (1, [int]$value | Measure-Object -Maximum).Maximum }
+    if ($value) {
+        try {
+            $seconds = ((Get-Date -Date $value) - (Get-Date)).TotalSeconds
+            if ($seconds -gt 0) { return [decimal]::Ceiling($seconds) }
+        } catch { Write-Verbose 'Retry-After nicht lesbar.' }
     }
     return $delay
 }
@@ -170,6 +179,23 @@ function Invoke-ReportRequest([string]$Uri, [string]$Body) {
         $options.ContentType = 'application/json'
     }
     for ($attempt = 0; ; $attempt++) {
+        if ($constrained) {
+            # Im eingeschränkten Sprachmodus verarbeitet das SDK die HTTP-Antwort.
+            $options.OutputType = 'Hashtable'
+            $options.StatusCodeVariable = 'graphStatus'
+            $options.ResponseHeadersVariable = 'graphHeaders'
+            $graphStatus = $null
+            $graphHeaders = $null
+            $data = Invoke-MgGraphRequest @options
+            if ($graphStatus -eq 200) { return $data }
+            if ($graphStatus -notin 429,503,504 -or $attempt -ge $MaxRetries) {
+                throw "Graph HTTP $graphStatus. SDK-Antwort prüfen."
+            }
+            $delay = Get-RetryDelay $graphHeaders $attempt
+            Write-Warning "Graph HTTP $graphStatus. Neuer Versuch in $delay s."
+            Start-Sleep -Seconds $delay
+            continue
+        }
         $response = Invoke-MgGraphRequest @options
         try {
             $code = [int]$response.StatusCode
@@ -202,14 +228,15 @@ function Get-OwnerBatch([string[]]$Ids) {
         if (!$batch.responses) { throw 'Batch ohne Antworten. Ausführung abgebrochen.' }
         $byId = @{}
         foreach ($part in $batch.responses) { $byId[$part.id] = $part }
-        $retry = [Collections.Generic.List[string]]::new()
+        $retry = @()
         $delay = 0.0
         foreach ($id in $pending) {
             $part = $byId[$id]
             if ($part.status -eq 401) { throw 'Anmeldung abgelaufen. Bitte erneut anmelden.' }
             if ((!$part -or $part.status -in 429,503,504) -and $attempt -lt $MaxRetries) {
-                $retry.Add($id)
-                $delay = [math]::Max($delay, [double](Get-RetryDelay $part.headers $attempt))
+                $retry += $id
+                $wait = Get-RetryDelay $part.headers $attempt
+                if ($wait -gt $delay) { $delay = $wait }
                 continue
             }
             $state = 'Lesefehler'
@@ -222,11 +249,11 @@ function Get-OwnerBatch([string[]]$Ids) {
                 }
                 $state = 'OK'
                 if (!$owners.Count) { $state = 'Keine zurueckgegeben' }
-                elseif ($owners.Where({ !$_.displayName },'First').Count) { $state = 'Details unvollstaendig' }
+                elseif (($owners | Where-Object { !$_.displayName } | Select-Object -First 1)) { $state = 'Details unvollstaendig' }
             } else {
                 Write-Warning "Besitzer $id nicht lesbar (HTTP $($part.status))."
             }
-            [pscustomobject]@{
+            @{
                 Id = $id
                 Status = $state
                 Names = $(foreach ($owner in $owners) {
@@ -235,7 +262,7 @@ function Get-OwnerBatch([string[]]$Ids) {
                 Ids = $owners.id -join ' | '
             }
         }
-        $pending = $retry.ToArray()
+        $pending = $retry
         if ($pending.Count) {
             Write-Warning "$($pending.Count) Teilanfragen werden in $delay s wiederholt."
             Start-Sleep -Seconds $delay
@@ -253,56 +280,55 @@ function Get-TeamOwners([string[]]$Ids, [string]$Directory) {
     if ($ResumeFrom) {
         Write-Warning 'Wiederaufnahme: Bereits gespeicherte Besitzer werden nicht erneut abgefragt.'
         $file = (Get-Item -LiteralPath $ResumeFrom).FullName
-        $reader = [IO.File]::OpenText($file)
-        try {
-            $header = ConvertFrom-Json -InputObject $reader.ReadLine()
-            foreach ($key in $identity.Keys) {
-                if ($header.$key -ne $identity[$key]) { throw "Checkpoint passt nicht zur Anmeldung ($key)." }
+        $lines = @(Get-Content -LiteralPath $file -Encoding utf8)
+        $header = ConvertFrom-Json -InputObject $lines[0]
+        foreach ($key in $identity.Keys) {
+            if ($header.$key -ne $identity[$key]) { throw "Checkpoint passt nicht zur Anmeldung ($key)." }
+        }
+        for ($i=1; $i -lt $lines.Count; $i++) {
+            if (!$lines[$i]) { continue }
+            try { $record = ConvertFrom-Json -InputObject $lines[$i] -ErrorAction Stop }
+            catch {
+                if ($i -lt $lines.Count-1) { throw }
+                Write-Warning 'Unvollständige letzte Checkpoint-Zeile ignoriert.'
+                break
             }
-            while ($null -ne ($line = $reader.ReadLine())) {
-                if (!$line) { continue }
-                try { $record = ConvertFrom-Json -InputObject $line -ErrorAction Stop }
-                catch {
-                    if (!$reader.EndOfStream) { throw }
-                    Write-Warning 'Unvollständige letzte Checkpoint-Zeile ignoriert.'
-                    break
-                }
-                if ($record.Id -and $record.Status -ne 'Lesefehler') { $cache[$record.Id] = $record }
-            }
-        } finally { $reader.Dispose() }
+            if ($record.Id -and $record.Status -ne 'Lesefehler') { $cache[$record.Id] = $record }
+        }
+        $lines = $null
     }
     # Beim Fortsetzen entsteht eine neue Datei. Die Eingabedatei bleibt unverändert.
     $writer = $null
     try {
         if ($EnableCheckpoint -or $ResumeFrom) {
             $file = Join-Path $Directory "Teams-Owners-$([guid]::NewGuid()).jsonl"
-            $writer = [IO.StreamWriter]::new([IO.File]::Open($file,'CreateNew','Write','Read'))
-            $writer.WriteLine((ConvertTo-Json -InputObject $identity -Compress))
-            foreach ($id in $Ids) {
-                if ($cache[$id]) { $writer.WriteLine((ConvertTo-Json -InputObject $cache[$id] -Compress)) }
-            }
-            $writer.Flush()
+            $writer = $true
+            ConvertTo-Json -InputObject $identity -Compress | Out-File -LiteralPath $file -Encoding utf8 -NoClobber
+            $Ids | ForEach-Object {
+                if ($cache[$_]) { ConvertTo-Json -InputObject $cache[$_] -Compress }
+            } | Out-File -LiteralPath $file -Encoding utf8 -Append
             Write-Host "Checkpoint: $file"
         }
         $todo = @(foreach ($id in $Ids) { if (!$cache[$id]) { $id } })
-        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $start = Get-Date
         for ($offset=0; $offset -lt $todo.Count; $offset += $BatchSize) {
-            $last = [math]::Min($offset + $BatchSize, $todo.Count) - 1
+            $last = $offset + $BatchSize - 1
+            if ($last -ge $todo.Count) { $last = $todo.Count - 1 }
+            $saved = @()
             $results = Get-OwnerBatch -Ids $todo[$offset..$last]
             foreach ($result in $results) {
                 $cache[$result.Id] = $result
                 if ($writer -and $result.Status -ne 'Lesefehler') {
-                    $writer.WriteLine((ConvertTo-Json -InputObject $result -Compress))
+                    $saved += ConvertTo-Json -InputObject $result -Compress
                 }
             }
-            if ($writer) { $writer.Flush() }
+            if ($saved.Count) { Add-Content -LiteralPath $file -Value $saved -Encoding utf8 }
             $remaining = $todo.Count - $last - 1
             $done = $Ids.Count - $remaining
-            $eta = [int]($clock.Elapsed.TotalSeconds * $remaining / ($last+1))
+            $eta = [int](((Get-Date) - $start).TotalSeconds * $remaining / ($last+1))
             Write-Progress -Activity 'Besitzer lesen' -Status "$done / $($Ids.Count)" -SecondsRemaining $eta -PercentComplete (100*$done/$Ids.Count)
         }
     } finally {
-        if ($writer) { $writer.Dispose() }
         Write-Progress -Activity 'Besitzer lesen' -Completed
     }
     return $cache
@@ -318,6 +344,7 @@ function Get-GraphItems([string]$Uri) {
 }
 
 # Die Exportfunktion benötigt keine Graph-Verbindung. Für Tests genügen lokale Zeilen.
+
 function Export-TeamReport {
     param(
         [object[]]$Rows,
@@ -329,12 +356,12 @@ function Export-TeamReport {
         [string]$HtmlPath
     )
     $count = $rows.Count
-    $ownerIssues = @($rows.Where({ $_.OwnerStatus -ne 'OK' })).Count
+    $ownerIssues = @($rows | Where-Object OwnerStatus -ne 'OK').Count
     $ownerNote = "Besitzerangaben prüfen: $ownerIssues"
     if ($ownerIssues) { Write-Warning $ownerNote }
     if ($ResumeFrom) { $ownerNote += ' · Enthält Besitzer aus einem früheren Lauf.' }
     $without = $total - $count - $unknown
-    $percent = if ($total) { [Math]::Round(100 * $count / $total, 1) } else { 0 }
+    $percent = if ($total) { [decimal]::Round((100 * $count / $total), 1) } else { 0 }
     $rate = if ($total) { $percent.ToString('0.#',[cultureinfo]'de-DE') + ' %' } else { '–' }
     $width = $percent.ToString([cultureinfo]::InvariantCulture)
     # Reihenfolge und Anzeigenamen für CSV und HTML an einer Stelle pflegen.
@@ -353,11 +380,16 @@ function Export-TeamReport {
     if ($count) {
         # Nur die CSV-Kopie gegen Formelauswertung in Tabellenprogrammen schützen.
         $rows | ForEach-Object {
-            $copy = $_.PSObject.Copy()
-            foreach ($p in $copy.PSObject.Properties) {
-                if ($p.Value -is [string] -and $p.Value -match '^\s*[=+@-]') { $p.Value = "'" + $p.Value }
+            $item = $_
+            $changed = $false
+            $safe = [ordered]@{}
+            foreach ($column in $columns) {
+                $value = $item.$column
+                if ($value -is [string] -and $value -match '^\s*[=+@-]') { $value = "'" + $value; $changed = $true }
+                $safe[$column] = $value
             }
-            $copy
+            if ($changed) { ConvertFrom-Json -InputObject (ConvertTo-Json -InputObject $safe -Compress) }
+            else { $item }
         } | Export-Csv -LiteralPath $CsvPath -Encoding utf8BOM -Delimiter ';' -NoTypeInformation -NoClobber
     } else {
         ($columns -join ';') | Out-File -LiteralPath $CsvPath -Encoding utf8BOM -NoClobber
@@ -365,7 +397,7 @@ function Export-TeamReport {
 
     function ConvertTo-HtmlText($Value) {
         if ([string]::IsNullOrWhiteSpace([string]$Value)) { return '–' }
-        [Net.WebUtility]::HtmlEncode([string]$Value)
+        ([string]$Value).Replace('&','&amp;').Replace('<','&lt;').Replace('>','&gt;')
     }
     # EscapeHtml verhindert, dass Gruppentexte den script-Block beenden.
     # Spaltennamen nur einmal übertragen. Jede Datenzeile ist ein Array in Spaltenreihenfolge.
@@ -525,14 +557,14 @@ $fields = 'id,displayName,description,mail,visibility,resourceProvisioningOption
 $total = 0
 $unknown = 0
 $labels = @{}
-$groups = [Collections.Generic.List[object]]::new()
+$groups = @{}
 Get-GraphItems "$base/groups?`$filter=$filter&`$select=$fields&`$top=999" | ForEach-Object {
     if ($_.resourceProvisioningOptions -contains 'Team') {
         $total++
         $ids = @($_.assignedLabels.labelId | Where-Object { $_ })
         if ($ids.Count) {
             $labels[$_.id] = $ids
-            $groups.Add($_)
+            $groups[$_.id] = $_
         } elseif ($null -eq $_.assignedLabels -or $_.assignedLabels.Count) {
             $unknown++
         }
@@ -559,7 +591,7 @@ if ($AuditDays -and $labels.Count) {
                         foreach ($labelId in $labels[$id]) {
                             $pattern = [regex]::Escape($labelId)
                             if ($change.newValue -notmatch $pattern -or $change.oldValue -match $pattern) { continue }
-                            $time = [datetimeoffset]$entry.activityDateTime
+                            $time = ([datetime]$entry.activityDateTime).ToUniversalTime()
                             if ($events[$id] -and $events[$id].Time -ge $time) { continue }
                             $actor = $entry.initiatedBy
                             $events[$id] = @{
@@ -582,11 +614,11 @@ if ($AuditDays -and $labels.Count) {
 
 # 4. Besitzer nur für Teams im Export abfragen. Fehler pro Team ausweisen.
 $ownerCache = Get-TeamOwners -Ids @($labels.Keys) -Directory $directory
-$rows = @(foreach ($group in $groups) {
+$rows = @(foreach ($group in $groups.Values) {
     $id = $group.id
     $ownerInfo = $ownerCache[$id]
     $hit = $events[$id]
-    [pscustomobject]@{
+    $row = @{
         TenantId = $tenant
         GroupId = $id
         Name = $group.displayName
@@ -601,11 +633,13 @@ $rows = @(foreach ($group in $groups) {
         Owners = $ownerInfo.Names
         OwnerIds = $ownerInfo.Ids
         AuditStatus = if ($hit) { 'Treffer' } elseif ($labels[$id]) { $auditState } else { 'Entfaellt' }
-        AuditTimeUtc = if ($hit) { $hit.Time.UtcDateTime.ToString('o') }
+        AuditTimeUtc = if ($hit) { $hit.Time.ToString('o') }
         AuditActor = $hit.Actor
         AuditLabelId = $hit.Label
         AuditEventId = $hit.Id
     }
+    if ($constrained) { ConvertFrom-Json -InputObject (ConvertTo-Json -InputObject $row -Compress) }
+    else { [pscustomobject]$row }
 })
 $groups.Clear()
 $ownerCache.Clear()
